@@ -5,20 +5,26 @@
 #   - session_start  registers this session with the local ah daemon
 #                    (driver "stream", the companion-stream shape the daemon
 #                    treats as can_receive).
-#   - pre_agent      injects pending DMs as additional_context on the next
-#                    user message (pickup path), and handles /ah:on /ah:off.
-#   - post_agent     hold-open waiter: after each main-agent turn, long-polls
-#                    the daemon for up to AH_WAKE_WINDOW seconds (default 3600,
-#                    must stay below this hook's timeout (3700s)). An armed inbound
-#                    waiter publishes readiness, so senders see the session as
-#                    deliverable while it waits. Activity stays idle while
-#                    listening and reports working when a DM arrives. A DM that
-#                    arrives is injected as a retry user message via
-#                    decision=deny + reason.
-#                    Limitation: once the window expires the session is idle
-#                    and no hook fires; mail then waits for the next user
-#                    message (pre_agent pickup). post_agent also shares a
-#                    3-retry-per-turn budget with post_llm.
+#   - pre_agent      stops the listener, injects pending DMs as
+#                    additional_context on the next user message (pickup
+#                    path), and handles /ah:on /ah:off.
+#   - post_agent     after each main-agent turn: hands over a pending DM as a
+#                    retry user message (decision=deny + reason), else reports
+#                    idle. It must return at once. Vibe runs the
+#                    post_agent hooks of all plugins one after another and
+#                    keeps the turn open meanwhile: a hook that waits here
+#                    keeps the pane "working", and an interrupt then discards
+#                    the answer, so the model never sees its own reply.
+#                    post_agent shares a 3-retry-per-turn budget with post_llm.
+#   - notification   turn_completed starts the listener. Vibe runs this hook in
+#                    the background, outside any turn. It long-polls the daemon
+#                    for up to AH_WAKE_WINDOW seconds (default 3600, must stay
+#                    below this hook's timeout of 3700 s), which publishes
+#                    readiness, and types an arriving DM into the session's
+#                    herdr pane once the input box is empty.
+#                    Limitation: outside herdr, after the window, or after an
+#                    interrupted turn nothing listens; mail then waits for the
+#                    next user message (pre_agent pickup).
 #   - session_end    ends the registration with the daemon.
 #   - pre_agent      inside a subagent (parent_session_id set): reports the
 #                    child observation (started on first sight, else activity)
@@ -51,6 +57,13 @@ name = "ah-post-agent"
 type = "post_agent"
 match = "main"
 command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" post-agent"
+timeout = 30.0
+
+[[hooks]]
+name = "ah-listen"
+type = "notification"
+match = "turn_completed"
+command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" listen"
 timeout = 3700.0
 
 [[hooks]]

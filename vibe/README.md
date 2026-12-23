@@ -3,18 +3,28 @@
 Agent Hub companion for Mistral Vibe. Registers each Vibe session with the
 local `ah` daemon and delivers Agent Hub DMs into the conversation.
 
+Install or update it with `scripts/install-vibe.sh` from the repository root.
+Sessions that are already open keep the version they started with.
+
 ## What it does
 
 - `session_start` hook: registers the session with the ah daemon
   (driver `stream`, the companion-stream shape the daemon treats as
   `can_receive`), resolving the harness pid from the ancestor process.
-- `post_agent` hook (main agent): hold-open waiter. After each turn it
-  long-polls the daemon for up to `AH_WAKE_WINDOW` seconds (default 3600 = 1 hour;
-  must stay below the hook timeout of 3700s in `ai.mistral.vibe/hooks.toml`).
-  An armed inbound waiter publishes readiness, so senders see the session as
-  deliverable while it waits. Activity reports `idle` while listening and
-  `working` only when a DM arrives. A DM that arrives is injected as a retry
-  user message (`decision: deny` + `reason`), which Vibe marks `vibe.injected`.
+- `post_agent` hook (main agent): runs after each turn. If a DM is already
+  pending, the hook hands it over as a retry user message (`decision: deny` +
+  `reason`, which Vibe marks `vibe.injected`); otherwise it reports `idle`. It
+  never waits. Vibe keeps the turn open until this hook returns, and an
+  interrupt during that time discards the answer: the user still sees it, but
+  the model does not.
+- `notification` hook for `turn_completed`: the listener. Vibe runs it in the
+  background after the turn. It long-polls the daemon for up to
+  `AH_WAKE_WINDOW` seconds, which publishes readiness, so senders see the
+  session as deliverable. When a DM arrives, it waits until the input box in the
+  session's herdr pane is empty and no turn runs, then pastes the message and
+  submits it. While a half-typed prompt is in the box, the DM waits; if the user
+  sends that prompt first, it carries the DM. One listener runs per session, and
+  the next prompt stops it.
 - `pre_agent` hook: injects pushed pending DMs as `additional_context` on the
   next user message, reports activity, and handles `/ah:off` and `/ah:on`
   (blocks the message, toggles the per-session off file, confirms in the UI).
@@ -39,18 +49,17 @@ local `ah` daemon and delivers Agent Hub DMs into the conversation.
 
 ## Limits (v1)
 
-- Vibe has no async-rewake hook equivalent (unlike Claude Code's
-  `asyncRewake`), so the waiter only holds the turn open for the configured
-  window after each turn. Mail arriving while the session sits idle waits for
-  the next user message.
+- The listener needs a herdr pane. In another terminal, after the listening
+  window, and after an interrupted turn, mail waits for the next user message.
+- herdr's `agent prompt` accepts only the agents herdr knows itself, so the
+  listener uses `pane send-text` and `pane send-keys`. It checks the input box
+  just before it pastes, so text typed in that moment joins the DM's prompt.
 - Mail sent while no session of the identity was live is not pushed to the
   next session (`message.pending` is empty); it is visible in the identity's
   `ah inbox`. Acking such mail currently fails hub-side with
   `invalid_receipt` (filed as an ah finding, 2026-12-19).
 - `post_agent` shares Vibe's 3-retry-per-turn budget with `post_llm`.
-- `vibe -p` one-shot runs exit after the final answer without waiting for
-  `post_agent` hooks, so the hold-open window only applies to interactive
-  sessions.
+- `vibe -p` one-shot runs do not listen: they exit after the final answer.
 - Child events are fire-and-forget: if the daemon is unreachable the
   observation is lost (fail-open); there is no local spool/replay yet.
 - Child identity is the Vibe child session id (`child-...`), used as both
@@ -60,10 +69,9 @@ local `ah` daemon and delivers Agent Hub DMs into the conversation.
 
 ## Wait times
 
-- Hold-open window: `AH_WAKE_WINDOW` env, default **3600s (1 hour)**, clamped 0-3600.
-  The post_agent hook timeout is 3700s in `ai.mistral.vibe/hooks.toml` — keep the
-  window below it; raise both to go longer. While the waiter is armed, readiness
-  is re-published to the hub at least every ~30s.
+- Listening window: `AH_WAKE_WINDOW` env, default **3600s (1 hour)**, clamped
+  0-3600. The `ah-listen` hook timeout is 3700s in `ai.mistral.vibe/hooks.toml`;
+  keep the window below it, and raise both to go longer.
 - Registration has no TTL: state persists in `~/.local/state/ah-companion/` until
   `session_end`; the daemon reaps sessions whose harness pid dies.
 
@@ -75,7 +83,8 @@ local `ah` daemon and delivers Agent Hub DMs into the conversation.
   protocol as the Claude/Codex companion `ahc.py`).
 
 State: `~/.local/state/ah-companion/vibe-session-<id>.json` (0600), off flag
-`vibe-session-<id>.off`, seen-children list `vibe-session-<id>.json.children`,
+`vibe-session-<id>.off`, listener lock `vibe-session-<id>.json.waiter`,
+seen-children list `vibe-session-<id>.json.children`,
 capability-sent marker `vibe-session-<id>.json.childcap`. Disable everything
 with `AH_COMPANION_DISABLE=1`.
 Disable the plugin with `disabled_plugins = ["ah-companion"]` in config.toml.

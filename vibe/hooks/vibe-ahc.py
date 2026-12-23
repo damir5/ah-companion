@@ -7,14 +7,16 @@ message.pending, message.ack, session.activity, session.end.
 
 Subcommands (hook payload JSON on stdin where noted):
   session-start   register this Vibe session with the daemon
-  pre-agent       /ah:on | /ah:off handling; inject pending DMs as
-                  additional_context; report activity working.
+  pre-agent       /ah:on | /ah:off handling; stop the listener; inject
+                  pending DMs as additional_context; report activity working.
                   Inside a subagent (parent_session_id set) it instead
                   reports the child observation to the daemon.
-  post-agent      ack handed mail, deliver arrived DMs as a retry user
-                  message (decision=deny + reason), else hold-open wait up to
-                  AH_WAKE_WINDOW seconds for one; report idle while listening
-                  and working only when a DM arrives
+  post-agent      ack handed mail, deliver a pending DM as a retry user
+                  message (decision=deny + reason), else report idle. It never waits: Vibe keeps the turn open, and drops
+                  the answer on an interrupt, until this hook returns.
+  listen          notification turn_completed, which Vibe runs in the
+                  background: wait up to AH_WAKE_WINDOW seconds for a DM and
+                  type it into the idle session's herdr pane
   child-activity  post_agent inside a subagent: report the child turn
                   observation (activity) attributed to the main session
   child-spawn-pre  pre_tool on the subagent spawn tool: observe only
@@ -38,8 +40,11 @@ Exit 0 with empty stdout always means "pass through"; failures fail open.
 import fcntl
 import json
 import os
+import re
 import secrets
+import signal
 import socket
+import subprocess
 import sys
 import time
 import uuid
@@ -51,6 +56,9 @@ HANDED_LIMIT = 100
 DEFAULT_WAKE_WINDOW = 3600
 CHILD_SOURCE = "vibe_hook"
 CHILD_SEEN_LIMIT = 256
+WAIT_SECONDS = 300  # one daemon wait; the listener checks the session between waits
+PANE_POLL_SECONDS = 2.0
+CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
 def log(msg):
@@ -547,7 +555,72 @@ def wake_window():
         value = float(os.environ.get("AH_WAKE_WINDOW") or DEFAULT_WAKE_WINDOW)
     except ValueError:
         value = DEFAULT_WAKE_WINDOW
-    return max(0.0, min(value, 3600.0))  # hook timeout in hooks.toml caps the effective window
+    return max(0.0, min(value, 3600.0))  # the ah-listen timeout in hooks.toml must stay above this
+
+
+def listener_path(session_id):
+    return state_file(session_id) + ".waiter"
+
+
+def stop_listener(session_id):
+    """End this session's listener, if one runs. The lock proves that the
+    recorded pid is the listener and not a process that reused its number."""
+    try:
+        f = open(listener_path(session_id), "r", encoding="utf-8")
+    except OSError:
+        return
+    with f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            try:
+                os.kill(int(f.read()), signal.SIGTERM)
+            except (ValueError, OSError):
+                pass
+
+
+def herdr(*args):
+    """Output of one herdr command, or None when it failed."""
+    try:
+        done = subprocess.run([os.environ["HERDR_BIN_PATH"], *args], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=10)
+    except (KeyError, OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def input_is_free(screen):
+    """True when Vibe's screen shows no running turn and an empty input box: a
+    lone ">" between two rules. An open question or approval replaces the box."""
+    lines = [line.strip() for line in screen.splitlines()]
+    rules = [i for i, line in enumerate(lines) if line.startswith("\u2500\u2500\u2500\u2500")]
+    if len(rules) < 2 or "to interrupt)" in screen:
+        return False
+    return [line for line in lines[rules[-2] + 1:rules[-1]] if line] == [">"]
+
+
+def pane_is_free(pane, harness_pid):
+    """True when text typed into the pane reaches this session's empty input
+    box. A vibe that is not its terminal's foreground job (suspended, or run
+    by another agent in that agent's pane) does not own the pane's input."""
+    try:
+        with os.popen("ps -o stat= -p %d 2>/dev/null" % int(harness_pid)) as p:
+            if "+" not in p.read():
+                return False
+    except (TypeError, ValueError):
+        return False
+    screen = herdr("pane", "read", pane, "--source", "visible")
+    return screen is not None and input_is_free(screen)
+
+
+def type_message(pane, text):
+    """Paste text into the pane as one block, without control characters that
+    could end the paste early, and submit it."""
+    paste = "\x1b[200~" + CONTROL_CHARS.sub("", text) + "\x1b[201~"
+    if herdr("pane", "send-text", pane, paste) is None:
+        return False
+    time.sleep(0.3)
+    return herdr("pane", "send-keys", pane, "enter") is not None
 
 
 def cmd_session_start():
@@ -577,6 +650,7 @@ def cmd_pre_agent():
         return report_child(payload)  # subagent turn start: report the child
     if disabled():
         return 0
+    stop_listener(session_id)  # this turn's own hooks deliver from here on
     prompt = (payload.get("prompt") or "").strip()
     cwd = payload.get("cwd") or os.getcwd()
 
@@ -633,86 +707,86 @@ def cmd_post_agent():
     state = load_state(session_id)
     if not state.get("token") or state.get("ended_at"):
         return 0
-    if not harness_alive(state.get("harness_pid")):
+    unacked = ack_handed(session_id, state)
+    messages = fetch_pending(state, unacked)
+    if messages:
+        m = messages[0]
+        hand_over(session_id, m["id"])
+        report_activity(state, "working")
+        emit({"decision": "deny", "reason": render_message(m)})
         return 0
+    report_activity(state, "idle")
+    return 0
 
-    # One waiter per session: a second one exits at once.
-    lock_path = state_file(session_id) + ".waiter"
-    lock = open(lock_path, "a")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        lock.close()
+
+def cmd_listen():
+    payload = read_payload()
+    session_id = payload.get("session_id") or ""
+    pane = os.environ.get("HERDR_PANE_ID")
+    if not session_id or payload.get("parent_session_id") or not pane or disabled():
         return 0
+    if os.environ.get("AGENT_HUB_RUN_ID"):
+        return 0  # ah run delivers to its own sessions
+    # Vibe shows a hook that dies from a signal as failed.
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    state_dir()
+    with open(listener_path(session_id), "a+", encoding="utf-8") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return 0  # one listener per session
+        lock.truncate(0)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        listen(session_id, pane)
+    return 0
 
-    try:
-        unacked = ack_handed(session_id, state)
-        messages = fetch_pending(state, unacked)
-        if messages:
-            m = messages[0]
-            if m.get("id"):
-                hand_over(session_id, m["id"])
-            report_activity(state, "working")
-            emit({"decision": "deny", "reason": render_message(m)})
-            return 0
 
-        window = wake_window()
-        if window <= 0:
-            report_activity(state, "idle")
-            return 0
-        # Listening for DMs is not work. The armed wait request publishes
-        # delivery readiness independently; stay idle until a DM arrives.
-        report_activity(state, "idle")
-        deadline = time.monotonic() + window
-        backoff = 2.0
-        while time.monotonic() < deadline:
-            state = load_state(session_id)
-            if not state.get("token") or state.get("ended_at") or is_off(session_id):
-                return 0
-            if not harness_alive(state.get("harness_pid")):
-                return 0
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                resp = request(
-                    {"type": "wait", "token": state["token"],
-                     "timeout_ms": int(remaining * 1000)},
-                    timeout=remaining + 20,
-                )
-            except OSError:
-                resp = {"error": "daemon unreachable"}
-            if resp.get("status") == "message" and isinstance(resp.get("message"), dict):
-                m = resp["message"]
-                if m.get("id") and not hand_over(session_id, m["id"]):
-                    continue  # already handed over; keep waiting
-                report_activity(state, "working")
-                emit({"decision": "deny", "reason": render_message(m)})
-                return 0
-            if resp.get("status") == "timeout":
-                backoff = 2.0
+def listen(session_id, pane):
+    """Wait for one DM and type it into the pane. The next turn's pre_agent
+    acks it, and the end of that turn starts the next listener."""
+    deadline = time.monotonic() + wake_window()
+    backoff = 2.0
+    message = None
+    while True:
+        remaining = deadline - time.monotonic()
+        state = load_state(session_id)
+        if (remaining <= 0 or not state.get("token") or state.get("ended_at")
+                or is_off(session_id) or not harness_alive(state.get("harness_pid"))):
+            return
+        if message is not None:
+            # Unhanded until the input box is free, so that a prompt the user
+            # sends first carries the message instead (pre_agent).
+            if not pane_is_free(pane, state.get("harness_pid")):
+                time.sleep(min(PANE_POLL_SECONDS, remaining))
                 continue
-            # Hub down or daemon restarting: retry with backoff, bounded by
-            # the window deadline, instead of going deaf.
-            time.sleep(min(backoff, max(0.0, deadline - time.monotonic())))
+            if not hand_over(session_id, message["id"]):
+                message = None  # delivered before, its ack is still open
+                time.sleep(PANE_POLL_SECONDS)
+                continue
+            if not type_message(pane, render_message(message)):
+                log("could not type message %s into pane %s" % (message["id"], pane))
+                handed(session_id, lambda ids: [i for i in ids if i != message["id"]])
+            return
+        wait = min(remaining, WAIT_SECONDS)
+        try:
+            resp = request({"type": "wait", "token": state["token"], "timeout_ms": int(wait * 1000)},
+                           timeout=wait + 20)
+        except OSError:
+            resp = {"error": "daemon unreachable"}
+        if resp.get("status") == "message" and (resp.get("message") or {}).get("id"):
+            message = resp["message"]
+        elif resp.get("status") == "timeout":
+            backoff = 2.0
+        else:
+            # Hub down or daemon restarting: retry instead of going deaf.
+            time.sleep(min(backoff, remaining))
             backoff = min(backoff * 2, 30.0)
-        report_activity(state, "idle")
-        return 0
-    finally:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lock.close()
-        try:
-            os.remove(lock_path)
-        except OSError:
-            pass
 
 
 def cmd_child_activity():
     """post_agent hook without the main match: fires on every turn end.
-    Main-agent turns exit at once (the match="main" waiter hook owns them);
+    Main-agent turns exit at once (the match="main" hook owns them);
     subagent turns report the child observation as activity."""
     payload = read_payload()
     if not payload.get("parent_session_id"):
@@ -781,6 +855,7 @@ def cmd_session_end():
     session_id = payload.get("session_id") or ""
     if not session_id:
         return 0
+    stop_listener(session_id)
     state = load_state(session_id)
     token = state.get("token")
     if not token:
@@ -806,6 +881,8 @@ def main():
             return cmd_pre_agent()
         if cmd == "post-agent":
             return cmd_post_agent()
+        if cmd == "listen":
+            return cmd_listen()
         if cmd == "child-activity":
             return cmd_child_activity()
         if cmd == "child-spawn-pre":
