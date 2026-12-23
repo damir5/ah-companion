@@ -1,0 +1,80 @@
+# Agent Hub companion hooks for Mistral Vibe.
+#
+# Delivery model (Vibe has no async-rewake hook equivalent, unlike Claude
+# Code's asyncRewake):
+#   - session_start  registers this session with the local ah daemon
+#                    (driver "stream", the companion-stream shape the daemon
+#                    treats as can_receive).
+#   - pre_agent      injects pending DMs as additional_context on the next
+#                    user message (pickup path), and handles /ah:on /ah:off.
+#   - post_agent     hold-open waiter: after each main-agent turn, long-polls
+#                    the daemon for up to AH_WAKE_WINDOW seconds (default 3600,
+#                    must stay below this hook's timeout (3700s)). An armed inbound
+#                    waiter publishes readiness, so senders see the session as
+#                    deliverable while it waits. Activity stays idle while
+#                    listening and reports working when a DM arrives. A DM that
+#                    arrives is injected as a retry user message via
+#                    decision=deny + reason.
+#                    Limitation: once the window expires the session is idle
+#                    and no hook fires; mail then waits for the next user
+#                    message (pre_agent pickup). post_agent also shares a
+#                    3-retry-per-turn budget with post_llm.
+#   - session_end    ends the registration with the daemon.
+#   - pre_agent      inside a subagent (parent_session_id set): reports the
+#                    child observation (started on first sight, else activity)
+#                    as a session.child event of the MAIN session.
+#   - post_agent     (second entry, no main match) inside a subagent: reports
+#                    the child turn end as session.child "activity" — turn end
+#                    is not a proven child stop, so never "ended".
+#   - pre_tool/post_tool on agents.spawn (main session): the spawn payload
+#                    carries no child identity in Vibe 3.2.x, so these observe
+#                    and log; they emit "started" only if a payload names the
+#                    child explicitly.
+#
+# State lives in ~/.local/state/ah-companion/ (0700, files 0600), never in
+# PLUGIN_DATA. Set AH_COMPANION_DISABLE=1 to disable every hook.
+
+[[hooks]]
+name = "ah-session-start"
+type = "session_start"
+command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" session-start"
+timeout = 15.0
+
+[[hooks]]
+name = "ah-pre-agent"
+type = "pre_agent"
+command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" pre-agent"
+timeout = 30.0
+
+[[hooks]]
+name = "ah-post-agent"
+type = "post_agent"
+match = "main"
+command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" post-agent"
+timeout = 3700.0
+
+[[hooks]]
+name = "ah-session-end"
+type = "session_end"
+command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" session-end"
+timeout = 10.0
+
+[[hooks]]
+name = "ah-child-spawn-pre"
+type = "pre_tool"
+match = "agents.spawn"
+command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" child-spawn-pre"
+timeout = 10.0
+
+[[hooks]]
+name = "ah-child-spawn-post"
+type = "post_tool"
+match = "agents.spawn"
+command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" child-spawn-post"
+timeout = 10.0
+
+[[hooks]]
+name = "ah-child-activity"
+type = "post_agent"
+command = "python3 \"$PLUGIN_ROOT/hooks/vibe-ahc.py\" child-activity"
+timeout = 15.0
