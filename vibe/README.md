@@ -4,7 +4,7 @@ Agent Hub companion for Mistral Vibe. Registers each Vibe session with the
 local `ah` daemon and delivers Agent Hub DMs into the conversation.
 
 Install or update it with `scripts/install-vibe.sh` from the repository root.
-Sessions that are already open keep the version they started with.
+Start a new Vibe session afterwards.
 
 ## What it does
 
