@@ -12,7 +12,8 @@ STATE=$(python3 "$AHC" state-path "$SID")
 if [ -n "$NAME" ]; then
   python3 "$AHC" rename "$SID" "$NAME"
 elif [ -f "$STATE" ]; then
-  echo "already connected as: $(jq -r .slug "$STATE")"
+  # The daemon can lose a session, for example in a restart. Registering again is safe and keeps the name.
+  if python3 "$AHC" register claude "$(jq -r .slug "$STATE")" "$SID" >/dev/null; then echo "already connected as: $(jq -r .slug "$STATE")"; else echo "connection failed; check that the ah daemon is running (ah status), then run /ah:on again"; fi
 else
   printf '{"session_id":"%s","cwd":"%s"}' "$SID" "$(pwd)" | AH_COMPANION_AUTOREGISTER=1 CLAUDE_PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT}" sh "${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh"
   if [ -f "$STATE" ]; then echo "connected as: $(jq -r .slug "$STATE")"; else echo "connection failed; check that the ah daemon is running (ah status), then run /ah:on again"; fi

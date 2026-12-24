@@ -770,6 +770,13 @@ def main() -> int:
         if not token:
             return register(os.environ.get("AH_COMPANION_HARNESS", "claude"), slug, session_id, auto_name=False)
         resp = request({"type": "session.rename", "token": token, "agent_slug": slug})
+        if resp.get("error_code") == "session_invalid":
+            # The daemon lost this session, for example in a restart: register it again under the new name.
+            save_state(session_id, {**state, "slug": slug})
+            code = register(state.get("harness") or os.environ.get("AH_COMPANION_HARNESS", "claude"), slug, session_id, auto_name=False)
+            if code:
+                save_state(session_id, state)
+            return code
         if resp.get("ok"):
             state["slug"] = slug
             save_state(session_id, state)

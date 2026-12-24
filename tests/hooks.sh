@@ -35,8 +35,14 @@ while True:
     if request["type"] == "message.pending" and os.path.exists(log + ".pending.json"):
         with open(log + ".pending.json") as f:
             messages = json.load(f)
+    answer = {"ok": True, "messages": messages}
+    if os.path.exists(log + ".lost"):  # the daemon restarted without this session
+        if request["type"] == "session.register":
+            os.remove(log + ".lost")
+        else:
+            answer = {"ok": False, "error_code": "session_invalid"}
     try:
-        conn.sendall((json.dumps({"ok": True, "messages": messages}) + "\n").encode())
+        conn.sendall((json.dumps(answer) + "\n").encode())
     except BrokenPipeError:
         pass  # session.activity does not wait for the answer
     conn.close()
@@ -105,6 +111,14 @@ command_on_named "$D" "$APP" team-worker >/dev/null
 check "/ah:on <name> connects an unconnected session under that name" '[ "$(jq -r .slug "$(state "$D")")" = team-worker ]'
 command_on_named "$D" "$APP" lead >/dev/null
 check "/ah:on <name> renames a connected session" '[ "$(jq -r .slug "$(state "$D")")" = lead ]'
+
+# The daemon can lose a session whose state file still exists; /ah:on registers it again.
+touch "$WORK/requests.log.lost"
+OUT=$(command_on_named "$D" "$APP" again)
+check "/ah:on <name> registers a session the daemon lost" 'printf "%s" "$OUT" | jq -e .ok >/dev/null && [ "$(jq -r .slug "$(state "$D")")" = again ] && [ ! -f "$WORK/requests.log.lost" ]'
+touch "$WORK/requests.log.lost"
+OUT=$(command_md on "$D" "$APP")
+check "/ah:on registers a session the daemon lost" 'printf "%s" "$OUT" | grep -q "already connected as: again" && [ ! -f "$WORK/requests.log.lost" ]'
 
 # /ah:off ends only the current session, not the newest one.
 : >"$WORK/requests.log"
