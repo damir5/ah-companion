@@ -56,7 +56,9 @@ reports the parent's activity.
   next prompt, which carries the waiting mail. The same applies after a turn
   that ended with an error.
 - The model needs permission to run `ah` commands such as the reply hint. In
-  agy's default request-review mode, you must approve each one.
+  agy's default request-review mode, you must approve each one. Auto mode also
+  asks before `ah reply`. While a question is open, new mail waits for the end of
+  the turn.
 - Mail that was sent while no session of the identity was live is not pushed to
   the next session. It is in `ah inbox`.
 - `agy --print` exits after its answer, so it receives no later mail.
