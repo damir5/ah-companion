@@ -7,38 +7,43 @@ message.ack, session.activity.
 
 Hook wiring (agy hooks.json, plugin root):
   SessionStart   -> session-start   register this conversation with the daemon
-  PreInvocation  -> pre-invocation  /ah:off | /ah:on; inject pushed pending DMs
-                     as a userMessage step at turn start (invocationNum == 0);
-                     report activity working
-  Stop           -> stop            hold-open waiter: long-poll the daemon up to
-                     AH_WAKE_WINDOW seconds (default 300, below the handler
-                     timeout); an armed inbound waiter publishes readiness so
-                     senders see the session as deliverable; a DM that arrives
-                     returns decision "continue" with the rendered message as
-                     reason (injected as a system message, loop re-enters)
+  PreInvocation  -> pre-invocation  stop the listener; /ah:off | /ah:on; inject
+                     pushed pending DMs as a userMessage step at turn start
+                     (invocationNum == 0); report activity working
+  Stop           -> stop            hand over a DM that is already pending
+                     (decision "continue" + reason), else report idle and start
+                     the listener. It never waits: agy keeps the turn open until
+                     this hook returns.
 
-agy hooks are synchronous and block the agent loop, so the Stop waiter holds
-the turn open the same way the Vibe post_agent waiter does. agy has no
-SessionEnd event: the daemon reaps the registration when the harness pid dies,
-and the waiter checks pid liveness on every poll.
+The listener is this script's "listen <conversationId>" command in a process of
+its own. It long-polls the daemon between turns, which publishes readiness, so
+senders see the session as deliverable. It gives an arriving DM to agy with
+"agy agentapi send-message", which starts a turn in the idle conversation. agy
+has no SessionEnd event: the daemon reaps the registration when the harness pid
+dies, and the listener ends when agy or the conversation is closed.
 
 Subagent child loops: agy fires the same hooks for each invoke_subagent child
 loop, with the child's own conversationId and the main conversation's
 rootConversationId. Child loops are never registered as ah sessions; instead
 each hook reports a session.child event (started / activity / ended) attributed
 to the parent session, using the parent's token and ah session id from the
-parent's state file. Child loops never run the hold-open waiter, never pick up
+parent's state file. Child loops never start the listener, never pick up
 DMs and never report the parent session's activity.
 
-State: ~/.local/state/ah-companion/agy-session-<id>.json (0600).
+State: ~/.local/state/ah-companion/agy-session-<id>.json (0600); the listener's
+last errors: agy-session-<id>.json.listener.log.
 Exit 0 with {} stdout always means "pass through"; failures fail open.
 """
 
 import fcntl
+import glob
 import json
+import math
 import os
 import secrets
+import signal
 import socket
+import subprocess
 import sys
 import time
 import uuid
@@ -46,7 +51,8 @@ import uuid
 HARNESS = "agy"
 DELIVERY_BUDGET = 8000
 HANDED_LIMIT = 100
-DEFAULT_WAKE_WINDOW = 3600
+WAIT_SECONDS = 60  # one daemon wait; the listener checks the session between waits
+AGY_DATA = os.path.expanduser("~/.gemini/antigravity-cli")
 
 
 def log(msg):
@@ -161,7 +167,8 @@ def set_off(session_id, off):
 
 
 def disabled():
-    return os.environ.get("AH_COMPANION_DISABLE") == "1"
+    """Also in an ah run peer: ah run registers it and delivers its messages."""
+    return os.environ.get("AH_COMPANION_DISABLE") == "1" or bool(os.environ.get("AGENT_HUB_RUN_ID"))
 
 
 def read_payload():
@@ -454,11 +461,97 @@ def emit(obj):
 
 
 def wake_window():
+    """Seconds the listener runs: AH_WAKE_WINDOW, else as long as the session."""
     try:
-        value = float(os.environ.get("AH_WAKE_WINDOW") or DEFAULT_WAKE_WINDOW)
-    except ValueError:
-        value = DEFAULT_WAKE_WINDOW
-    return max(0.0, min(value, 3600.0))
+        return max(0.0, float(os.environ["AH_WAKE_WINDOW"]))
+    except (KeyError, ValueError):
+        return math.inf
+
+
+def current_state(session_id, cwd):
+    """This session's registration. A conversation resumed in a new agy process
+    registers again: the daemon dropped it when the old process ended."""
+    state = load_state(session_id)
+    if state.get("token") and state.get("harness_pid") == resolve_harness_pid():
+        return state
+    return register(session_id, cwd)
+
+
+def listener_path(session_id):
+    return state_file(session_id) + ".waiter"
+
+
+def start_listener(session_id):
+    """Run the listener in its own process session, without the hook's pipes, so
+    that agy does not wait for it."""
+    with open(state_file(session_id) + ".listener.log", "w", encoding="utf-8") as errors:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "listen", session_id],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
+                         start_new_session=True)
+
+
+def stop_listener(session_id):
+    """End this session's listener, if one runs, and wait until it is gone: it
+    finishes a delivery it has begun. The lock proves that the recorded pid is
+    the listener and not a process that reused its number."""
+    try:
+        f = open(listener_path(session_id), "r", encoding="utf-8")
+    except OSError:
+        return
+    with f:
+        for attempt in range(50):
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                pass
+            if attempt == 0:
+                try:
+                    os.kill(int(f.read()), signal.SIGTERM)
+                except (ValueError, OSError):
+                    return
+            time.sleep(0.1)
+
+
+def conversation_open(session_id):
+    """False when agy closed this conversation (/clear, /resume, exit). agy locks
+    presence/<id>.lock while the conversation is open; without that file only
+    the harness pid tells."""
+    try:
+        with open(os.path.join(AGY_DATA, "presence", session_id + ".lock"), "r") as f:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+
+
+def agy_server(harness_pid):
+    """Environment that points agentapi at the server inside this agy process.
+    agy gives it to the agent's commands but not to hooks, so it is read from
+    the file that each agy process writes about itself."""
+    for path in glob.glob(os.path.join(AGY_DATA, "daemon", "*.json")):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                server = json.load(f)
+            if server["pid"] == harness_pid:
+                return {"ANTIGRAVITY_LS_ADDRESS": "127.0.0.1:%d" % server["httpPort"],
+                        "ANTIGRAVITY_CSRF_TOKEN": server["csrfToken"]}
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+def send_to_conversation(server, session_id, text):
+    try:
+        done = subprocess.run(["agy", "agentapi", "send-message", "--title=Agent Hub", session_id, text],
+                              env=dict(os.environ, **server), stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("send-message failed: %s" % type(e).__name__)
+        return False
+    if done.returncode != 0:
+        log("send-message exit %d: %s" % (done.returncode, (done.stdout + done.stderr).strip()[:300]))
+    return done.returncode == 0
 
 
 def cmd_session_start():
@@ -473,7 +566,7 @@ def cmd_session_start():
     if root:
         # Subagent child loop: never register it as its own ah session.
         # Report it as a child of the main-loop parent session instead.
-        if os.environ.get("AGENT_HUB_RUN_ID") or is_off(root):
+        if is_off(root):
             emit({})
             return 0
         parent = find_parent_state(root)
@@ -485,8 +578,6 @@ def cmd_session_start():
         return 0
     if is_off(session_id):
         return 0
-    if os.environ.get("AGENT_HUB_RUN_ID"):
-        return 0  # ah run peer sessions register through ah run
     state = register(session_id, cwd)
     if state:
         log("registered as %s" % state.get("slug"))
@@ -503,11 +594,11 @@ def cmd_pre_invocation():
     root = child_root_id(payload)
     if root:
         # Child loop: report child activity at turn start only. No DM pickup,
-        # no /ah:off | /ah:on, no parent-session activity, no hold-open.
+        # no /ah:off | /ah:on, no parent-session activity.
         if payload.get("invocationNum") != 0:
             emit({})
             return 0
-        if os.environ.get("AGENT_HUB_RUN_ID") or is_off(root):
+        if is_off(root):
             emit({})
             return 0
         parent = find_parent_state(root)
@@ -520,6 +611,7 @@ def cmd_pre_invocation():
     if payload.get("invocationNum") != 0:
         emit({})
         return 0
+    stop_listener(session_id)  # this turn's own hooks deliver from here on
     cwd = payload.get("cwd") or os.getcwd()
     last_input = (payload.get("lastUserInput") or "").strip()
 
@@ -528,11 +620,11 @@ def cmd_pre_invocation():
         emit({"injectSteps": [{"errorMessage": {"userMessage": "Agent Hub companion off for this session; DMs wait in ah inbox."}}],
               "terminationBehavior": "terminate"})
         return 0
-    if last_input == "/ah:on" or last_input.startswith("/ah:on "):
+    # lastUserInput stays "/ah:on" in a turn that a DM starts right after it.
+    dm_turn = not is_off(session_id) and handed(session_id, lambda ids: ids)
+    if (last_input == "/ah:on" or last_input.startswith("/ah:on ")) and not dm_turn:
         set_off(session_id, False)
-        state = load_state(session_id)
-        if not state.get("token"):
-            state = register(session_id, cwd)
+        state = current_state(session_id, cwd)
         slug = (state or {}).get("slug") or "?"
         emit({"injectSteps": [{"errorMessage": {"userMessage": "Agent Hub companion on; registered as %s." % slug}}],
               "terminationBehavior": "terminate"})
@@ -541,12 +633,10 @@ def cmd_pre_invocation():
         emit({})
         return 0
 
-    state = load_state(session_id)
-    if not state.get("token"):
-        state = register(session_id, cwd)
-        if not state:
-            emit({})
-            return 0
+    state = current_state(session_id, cwd)
+    if not state:
+        emit({})
+        return 0
     report_activity(state, "working")
     unacked = ack_handed(session_id, state)
     messages = fetch_pending(state, unacked)
@@ -582,9 +672,9 @@ def cmd_stop():
     root = child_root_id(payload)
     if root:
         # Child loop end: report it and let the turn end. Child loops never
-        # run the hold-open waiter and never touch the parent session's
+        # start the listener and never touch the parent session's
         # mailbox or activity.
-        if not os.environ.get("AGENT_HUB_RUN_ID") and not is_off(root):
+        if not is_off(root):
             parent = find_parent_state(root)
             if parent.get("token"):
                 report_child_event(parent, session_id, "ended",
@@ -599,88 +689,91 @@ def cmd_stop():
         emit({"decision": "allow"})
         return 0
 
-    # One waiter per session: a second one exits at once.
-    lock_path = state_file(session_id) + ".waiter"
-    lock = open(lock_path, "a")
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        lock.close()
-        emit({"decision": "allow"})
-        return 0
-
-    try:
-        reason = payload.get("terminationReason") or ""
-        continuation = bool(payload.get("continuationActive"))
-        # A canceled or errored turn stops now; mail waits for the next turn.
-        if reason in ("USER_CANCELED", "ERROR"):
-            emit({"decision": "allow"})
-            return 0
-
-        unacked = ack_handed(session_id, state)
-        messages = fetch_pending(state, unacked)
-        if messages:
-            m = messages[0]
-            if m.get("id"):
-                hand_over(session_id, m["id"])
-            report_activity(state, "working")
-            emit({"decision": "continue", "reason": render_message(m)})
-            return 0
-
-        # Only a normally completed turn holds open for mail, and only when
-        # this turn was not already continued (bounds forced continuations).
-        window = wake_window()
-        if reason != "NO_TOOL_CALL" or continuation or window <= 0:
-            report_activity(state, "idle")
-            emit({"decision": "allow"})
-            return 0
-
-        deadline = time.monotonic() + window
-        backoff = 2.0
-        while time.monotonic() < deadline:
-            state = load_state(session_id)
-            if not state.get("token") or state.get("ended_at") or is_off(session_id):
-                emit({"decision": "allow"})
-                return 0
-            if not harness_alive(state.get("harness_pid")):
-                emit({"decision": "allow"})
-                return 0
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            try:
-                resp = request(
-                    {"type": "wait", "token": state["token"],
-                     "timeout_ms": int(remaining * 1000)},
-                    timeout=remaining + 20,
-                )
-            except OSError:
-                resp = {"error": "daemon unreachable"}
-            if resp.get("status") == "message" and isinstance(resp.get("message"), dict):
-                m = resp["message"]
-                if m.get("id") and not hand_over(session_id, m["id"]):
-                    continue  # already handed over; keep waiting
-                report_activity(state, "working")
-                emit({"decision": "continue", "reason": render_message(m)})
-                return 0
-            if resp.get("status") == "timeout":
-                backoff = 2.0
-                continue
-            time.sleep(min(backoff, max(0.0, deadline - time.monotonic())))
-            backoff = min(backoff * 2, 30.0)
+    reason = payload.get("terminationReason") or ""
+    # A canceled or errored turn stops now; mail waits for the next turn.
+    if reason in ("USER_CANCELED", "ERROR"):
         report_activity(state, "idle")
         emit({"decision": "allow"})
         return 0
-    finally:
+
+    unacked = ack_handed(session_id, state)
+    messages = fetch_pending(state, unacked)
+    # A turn at agy's forced-continuation limit cannot continue; the listener
+    # then delivers the mail in a new turn.
+    if messages and reason != "MAX_FORCED_INVOCATIONS":
+        hand_over(session_id, messages[0]["id"])
+        report_activity(state, "working")
+        emit({"decision": "continue", "reason": render_message(messages[0])})
+        return 0
+    report_activity(state, "idle")
+    if wake_window() > 0:
+        start_listener(session_id)
+    emit({"decision": "allow"})
+    return 0
+
+
+def cmd_listen(session_id):
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+    with open(listener_path(session_id), "a+", encoding="utf-8") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            pass
-        lock.close()
-        try:
-            os.remove(lock_path)
-        except OSError:
-            pass
+            return 0  # one listener per session
+        lock.truncate(0)
+        lock.write(str(os.getpid()))
+        lock.flush()
+        listen(session_id)
+    return 0
+
+
+def listen(session_id):
+    """Wait for one DM and start a turn with it. That turn's hooks ack it, and
+    its end starts the next listener."""
+    deadline = time.monotonic() + wake_window()
+    backoff = 2.0
+    message = None
+    while True:
+        remaining = deadline - time.monotonic()
+        state = load_state(session_id)
+        if (remaining <= 0 or not state.get("token") or is_off(session_id)
+                or not harness_alive(state.get("harness_pid")) or not conversation_open(session_id)):
+            return
+        server = agy_server(state.get("harness_pid"))
+        if server is None:
+            # Not listening keeps the session from looking deliverable.
+            log("no agy server file for pid %s; mail waits for the next prompt" % state.get("harness_pid"))
+            return
+        if message is not None:
+            # From here to the end of the send, a new turn waits for the result.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if hand_over(session_id, message["id"]):
+                if send_to_conversation(server, session_id, render_message(message)):
+                    return
+                handed(session_id, lambda ids: [i for i in ids if i != message["id"]])
+            signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+            message = None
+        else:
+            # Mail that arrived between the turn's last check and this wait, or
+            # that went to the wait of a stopped listener.
+            pending = fetch_pending(state, handed(session_id, lambda ids: ids))
+            if pending:
+                message = pending[0]
+                continue
+            wait = min(remaining, WAIT_SECONDS)
+            try:
+                resp = request({"type": "wait", "token": state["token"], "timeout_ms": int(wait * 1000)},
+                               timeout=wait + 20)
+            except OSError:
+                resp = {"error": "daemon unreachable"}
+            if resp.get("status") == "timeout":
+                backoff = 2.0
+                continue
+            if resp.get("status") == "message" and (resp.get("message") or {}).get("id"):
+                message = resp["message"]
+                continue  # the conversation may have been closed during the wait
+        # Hub down, daemon restarting or agy refused: retry instead of going deaf.
+        time.sleep(min(backoff, remaining))
+        backoff = min(backoff * 2, 30.0)
 
 
 def main():
@@ -694,6 +787,8 @@ def main():
             return cmd_pre_invocation()
         if cmd == "stop":
             return cmd_stop()
+        if cmd == "listen":
+            return cmd_listen(sys.argv[2])
     except Exception as e:  # fail open: never break the agent loop
         log("error in %s: %r" % (cmd, e))
         emit({})

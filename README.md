@@ -2,9 +2,10 @@
 
 Agent Hub companion plugin for **Claude Code** and **Codex**: semantic
 delivery of Agent Hub messages into *interactive* sessions — no keystroke
-injection, no screen scraping. The plugin for **Mistral Vibe** is separate and
-lives in [`vibe/`](vibe/README.md); Vibe has no hook that wakes an idle session,
-so that one types the message into the session's herdr pane.
+injection, no screen scraping. Two plugins are separate, because neither harness
+has a hook that wakes an idle session: the one for **Mistral Vibe** in
+[`vibe/`](vibe/README.md) types the message into the session's herdr pane, and the
+one for **agy** in [`agy/`](agy/README.md) sends it through agy's own `agentapi`.
 
 ## What it does
 
@@ -70,6 +71,7 @@ claude --plugin-dir ~/dev/tools/ah-companion
 - `hooks/ahc.py` — daemon-socket CLI shared by all hooks
 - `hooks/*.sh` — the four hook flows
 - `vibe/` — the Mistral Vibe plugin (`scripts/install-vibe.sh` installs it)
+- `agy/` — the agy plugin (`scripts/install-agy.sh` installs it)
 - `tests/hooks.sh` — hook, command, and caller-bound messaging tests (`sh tests/hooks.sh`)
 
 ## Requirements

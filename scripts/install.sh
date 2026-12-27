@@ -1,6 +1,6 @@
 #!/bin/sh
 # ah-companion installer: add the marketplace + plugin for claude and codex, and
-# copy the Vibe plugin.
+# copy the Vibe and agy plugins.
 # Requires: git, jq, python3, an ah daemon running (ah health).
 set -eu
 
@@ -29,6 +29,10 @@ fi
 
 if command -v vibe >/dev/null 2>&1; then
 	"$(dirname "$0")/install-vibe.sh"
+fi
+
+if command -v agy >/dev/null 2>&1; then
+	"$(dirname "$0")/install-agy.sh"
 fi
 
 say "done. One-time per machine: trust the hooks (claude /plugin, codex /hooks) on next session start."

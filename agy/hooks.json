@@ -18,7 +18,7 @@
       {
         "type": "command",
         "command": "python3 ./hooks/agy-ahc.py stop",
-        "timeout": 3700
+        "timeout": 30
       }
     ]
   }

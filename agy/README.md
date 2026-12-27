@@ -1,99 +1,87 @@
 # ah-companion (agy)
 
-Agent Hub companion for the agy (Antigravity) CLI. Registers each agy
+Agent Hub companion for agy, the Antigravity CLI. It registers each agy
 conversation with the local `ah` daemon and delivers Agent Hub DMs into the
-conversation. Installed as a global plugin at `~/.gemini/config/plugins/ah-companion/`.
+conversation, also while the conversation is idle.
+
+Install or update it with `scripts/install-agy.sh` from the repository root. The
+script copies this directory to `~/.gemini/config/plugins/ah-companion/`.
 
 ## What it does
 
-- `SessionStart` hook: registers the conversation with the ah daemon
-  (driver `stream`, the companion-stream shape the daemon treats as
-  `can_receive`), resolving the harness pid from the ancestor process.
-- `Stop` hook: hold-open waiter. When a turn completes normally
-  (`terminationReason == "NO_TOOL_CALL"`), it long-polls the daemon for up to
-  `AH_WAKE_WINDOW` seconds (default 3600 = 1 hour; the handler timeout in
-  `hooks.json` is 3700, so the window must stay below that). An armed inbound waiter
-  publishes readiness, so senders see the session as deliverable while it
-  waits. A DM that arrives returns `decision: "continue"` with the rendered
-  message as `reason` — agy re-enters the loop and the model sees the DM.
-- `PreInvocation` hook (gated on `invocationNum == 0`, turn start only):
-  injects pushed pending DMs as a `userMessage` step, reports activity
-  working, and handles `/ah:off` and `/ah:on` (terminates the turn with a
-  confirmation message and toggles the per-session off file).
-- Subagent child loops: agy fires the same hooks for every `invoke_subagent`
-  child loop, with the child's own `conversationId` and the main
-  conversation's `rootConversationId`. Child loops are **never** registered as
-  ah sessions. Instead each hook reports a `session.child` event to the daemon
-  (`source: "agy_hook"`, attrs under the `child` key, authenticated with the
-  parent's token): `started` on the child's SessionStart, `activity` on the
-  child's turn-start PreInvocation (`invocationNum == 0` only), and `ended`
-  (with `terminal_reason` from `terminationReason`) on the child's Stop. The
-  parent is found by `rootConversationId` in
-  `~/.local/state/ah-companion/agy-session-*.json`. Child loops never run the
-  hold-open waiter, never pick up DMs, never handle `/ah:off`/`/ah:on`, and
-  never report the parent session's activity. If the parent has no state file
-  (companion off, not registered, or `ah run` peer), the child is silently
-  skipped — fail-open.
-- No `SessionEnd` event exists in agy: the daemon reaps the registration when
-  the harness pid dies, and the waiter checks pid liveness on every poll.
+- `SessionStart` hook: registers the conversation with the daemon (driver
+  `stream`, which the daemon treats as able to receive messages). It finds the
+  agy process among its ancestors, because the registration must last as long
+  as that process.
+- `Stop` hook: runs when a turn ends. If a DM is already pending, the hook
+  returns `decision: "continue"` with the message as `reason`, and the model
+  sees it in the same turn. Otherwise it reports `idle`, starts the listener,
+  and returns. It never waits, because agy shows the turn as working until the
+  hook returns.
+- Listener: a separate process, one per conversation, that runs between turns.
+  It waits on the daemon, so senders see the session as deliverable. When a DM
+  arrives, the listener runs `agy agentapi send-message`, which starts a turn in
+  the idle conversation. Text in the input box stays there.
+- `PreInvocation` hook, on the first model call of a turn: stops the listener,
+  reports `working`, adds pending DMs to the turn as a `userMessage` step, and
+  handles `/ah:off` and `/ah:on`. A conversation that was resumed in a new agy
+  process registers again here.
 
-## Verified end-to-end (2026-12-19, agy 1.6.1)
+The listener ends when the next turn starts, after `/ah:off`, when agy exits, and
+when you leave the conversation (for example with `/clear`). It checks the last
+two at least once a minute, and always before it delivers a message.
 
-DM sent from another session → waiter armed → hub shows `deliverable: yes` →
-DM injected via Stop `continue` → the model ran `ah reply` itself (the daemon
-resolves the session by ancestor pid, so model-run ah commands work without
-env vars) → reply landed in the thread → delivery receipt `accepted` in 12s.
-`/ah:off` and `/ah:on` tested (turn terminates with a confirmation message;
-non-zero exit in `-p` mode is the documented errorMessage behavior).
+In sessions that `ah run` starts, the plugin does nothing: `ah run` registers
+them and delivers their messages.
+
+### Subagents
+
+agy fires the same hooks for every `invoke_subagent` child, with the child's own
+`conversationId` and the main conversation's `rootConversationId`. A child is
+never registered as a session. Its hooks send `session.child` events with the
+parent's token instead: `started` on `SessionStart`, `activity` at the start of a
+turn, and `ended` with the `terminal_reason` on `Stop`. If the parent has no state
+file, the child is skipped. A child never starts the listener, receives DMs, or
+reports the parent's activity.
 
 ## Limits
 
-- agy hooks are synchronous: no idle wake. The waiter only holds the turn open
-  for the window after each turn; mail arriving while the session sits idle
-  waits for the next user message (PreInvocation pickup). For push to an idle
-  agy, use `ah attach` surface binding in a tmux/WezTerm/Herdr pane.
-- Forced continuations are bounded: the waiter skips the hold-open when
-  `continuationActive` is true, and agy caps forced continuations
-  (`MAX_FORCED_INVOCATIONS`).
-- Model-run `ah` commands (e.g. the reply hint) need command permission: in
-  agy's default request-review mode the user is prompted for each one; run in
-  a mode that allows commands (auto / accept-edits / skip-permissions) for
-  unattended replies.
-- Mail sent while no session of the identity was live is not pushed to the
-  next session; it is visible in the identity's `ah inbox` (acking such mail
-  currently fails hub-side with `invalid_receipt` — filed as an ah finding).
-- `agy --print` one-shot runs do wait for the Stop hook, so the hold-open
-  window applies there too; set `AH_WAKE_WINDOW=0` to disable it.
-- Child events are fire-and-forget: if the daemon is unreachable when a child
-  hook fires, that observation is lost (logged to stderr) rather than spooled.
-  The daemon durably queues accepted events and replays them to the hub.
-- `ah status`'s `child_capture` section reflects capture *capability* markers,
-  which this hook does not send; child lifecycle records themselves are stored
-  hub-side (SessionChildren) and surface in the hub UI, not in the CLI.
+- agy does not show a DM that the listener delivers. You see only the model's
+  answer.
+- agy gives its server address and token to the agent's commands but not to
+  hooks. The listener reads them from the file that each agy process writes in
+  `~/.gemini/antigravity-cli/daemon/`. agy does not document this file. If the
+  file is missing, nothing listens, and mail waits for your next prompt.
+- After an interrupted turn, agy fires no `Stop` hook. Nothing listens until your
+  next prompt, which carries the waiting mail. The same applies after a turn
+  that ended with an error.
+- The model needs permission to run `ah` commands such as the reply hint. In
+  agy's default request-review mode, you must approve each one.
+- Mail that was sent while no session of the identity was live is not pushed to
+  the next session. It is in `ah inbox`.
+- `agy --print` exits after its answer, so it receives no later mail.
+- Child events are not stored locally. If the daemon is unreachable when a child
+  hook fires, that event is lost.
 
-## Wait times
+## Settings
 
-- Hold-open window: `AH_WAKE_WINDOW` env, default **3600s (1 hour)**, clamped 0–3600.
-  The Stop handler timeout is 3700s in `hooks.json` — keep the window below it;
-  raise both to go longer.
-- While the waiter is armed, readiness is re-published to the hub at least
-  every ~30s (the hub treats readiness older than 30s as stale).
-- Registration has no TTL: state persists in
-  `~/.local/state/ah-companion/agy-session-<id>.json` (0600) until the harness
-  pid dies and the daemon reaps the session.
+- `AH_WAKE_WINDOW`: seconds that the listener runs after a turn. Without it, the
+  listener runs as long as the conversation is open. `0` turns the listener off;
+  mail then arrives at turn end and with your next prompt.
+- `AH_COMPANION_DISABLE=1`: turns off every hook.
+- `/ah:off` and `/ah:on`: disconnect and connect one conversation.
+- `agy plugin disable ah-companion`: turns off the plugin.
 
 ## Files
 
-- `plugin.json` — plugin manifest (`name` only).
-- `hooks.json` — named hook `ah-companion` with SessionStart / PreInvocation /
-  Stop handlers (plugin-root relative commands, per agy's plugin hook rules).
-- `hooks/agy-ahc.py` — daemon protocol client (same JSON-over-UNIX-socket
-  protocol as the Claude/Codex/Vibe companions).
+- `plugin.json`: plugin manifest.
+- `hooks.json`: hook wiring.
+- `hooks/agy-ahc.py`: the hooks and the listener. It uses the same JSON protocol
+  over the daemon's UNIX socket as the other companions.
 
-## Turning it off
+State is in `~/.local/state/ah-companion/`, readable only by you:
+`agy-session-<id>.json` (registration), `.json.handed` (messages not yet
+acknowledged), `.json.waiter` (listener lock and pid), `.json.listener.log` (the
+last listener's errors), and `agy-session-<id>.off` (set by `/ah:off`).
 
-- Per session: type `/ah:off` (and `/ah:on` to re-enable).
-- Whole plugin: `agy plugin disable ah-companion` (writes the config.json
-  plugins map), or set `"enabled": false` on the hook in `hooks.json`.
-- Everything: `AH_COMPANION_DISABLE=1` in the environment.
-- No hold-open but keep pickup: `AH_WAKE_WINDOW=0`.
+Tests: `python3 tests/agy.py`.
