@@ -1,0 +1,25 @@
+{
+  "ah-companion": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/agy-ahc.py session-start",
+        "timeout": 15
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/agy-ahc.py pre-invocation",
+        "timeout": 30
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./hooks/agy-ahc.py stop",
+        "timeout": 3700
+      }
+    ]
+  }
+}
