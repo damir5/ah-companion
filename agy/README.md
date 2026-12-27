@@ -51,7 +51,8 @@ reports the parent's activity.
 - agy gives its server address and token to the agent's commands but not to
   hooks. The listener reads them from the file that each agy process writes in
   `~/.gemini/antigravity-cli/daemon/`. agy does not document this file. If the
-  file is missing, nothing listens, and mail waits for your next prompt.
+  file is missing, nothing listens, and mail waits for your next prompt. agy
+  1.5.30 does not write it; agy 1.6.1 and 1.6.4 do.
 - After an interrupted turn, agy fires no `Stop` hook. Nothing listens until your
   next prompt, which carries the waiting mail. The same applies after a turn
   that ended with an error.
